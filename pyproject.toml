@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "licenta-cicd"
+version = "0.1.0"
+description = "Container hardening checks for CI/CD — sister tool to the licenta web app"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "DHH"}]
+dependencies = [
+    "bashlex>=0.18",
+    "dockerfile-parse>=2.0",
+]
+
+[project.scripts]
+licenta-cicd = "licenta_cicd.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["licenta_cicd"]
