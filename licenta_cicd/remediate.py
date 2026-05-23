@@ -1,22 +1,16 @@
 """
-Remediation — applies HIGH-confidence fixes to a Dockerfile and produces
-a patched version. MEDIUM/LOW fixes are listed in the summary as
-advisory only (their diffs are shown but not committed).
+Remediation — applies HIGH-confidence fixes to a Dockerfile OR a
+docker-compose YAML and produces a patched version. MEDIUM/LOW fixes
+are listed in the summary as advisory only (their diffs are shown but
+not committed).
 
-Confidence tiers come from the vendored FIXERS list. Filtering by tier
-is the single knob; the engine itself is unchanged from the web app.
-
-Behaviour:
-  - The patched file is always written, even if no fixes applied (it
-    will be byte-identical to the input). The caller / workflow can
-    diff to decide whether a PR is worth opening.
-  - The summary section appended to GITHUB_STEP_SUMMARY shows what was
-    applied and what was *suggested but not applied*, with the diffs
-    inline so the developer can see each proposal.
+The kind is auto-detected from the filename: anything matching
+`compose*.y[a]ml` or `docker-compose*.y[a]ml` is treated as compose;
+everything else is treated as Dockerfile. The two paths use different
+vendored fixer libraries but expose the same {fix_id, rule, confidence,
+description, diff} shape, so the rest of the code is uniform.
 """
 from pathlib import Path
-
-from ._vendor.remediation import FIXERS, apply_fixes, preview_fixes
 
 
 _TIER_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
@@ -27,37 +21,65 @@ def _parse_tiers(spec: str) -> set[str]:
     return {t.strip().upper() for t in spec.split(",") if t.strip()}
 
 
+def _is_compose(path: Path) -> bool:
+    """
+    Detect whether the file is a docker-compose YAML.
+
+    Filename match (`*compose*.y[a]ml`) catches the common case. We
+    also peek at the content because in CI workflows the file may be
+    copied to a temp location with a renamed basename — in which case
+    the presence of a top-level `services:` key gives it away. A
+    Dockerfile cannot contain that string at column 0.
+    """
+    name = path.name.lower()
+    if (name.endswith(".yml") or name.endswith(".yaml")) and "compose" in name:
+        return True
+    try:
+        text = path.read_text(errors="replace")
+    except Exception:
+        return False
+    for line in text.splitlines()[:50]:
+        if line.startswith("services:"):
+            return True
+    return False
+
+
+def _engine(path: Path):
+    """Return (preview_fixes, apply_fixes) for the right vendored engine."""
+    if _is_compose(path):
+        from ._vendor.compose_remediation import preview_fixes, apply_fixes
+    else:
+        from ._vendor.remediation import preview_fixes, apply_fixes
+    return preview_fixes, apply_fixes
+
+
 def remediate(
-    dockerfile: Path,
+    file: Path,
     out_path: Path,
     *,
     apply_tiers: set[str] | None = None,
 ) -> dict:
     """
-    Run remediation. Returns a dict summarising what happened:
-        {
-            'changed': bool,
-            'applied':   [ {id, rule, confidence, description, diff, messages} ],
-            'suggested': [ {id, rule, confidence, description, diff} ],
-            'patched':   <str — the patched content>,
-        }
-    `apply_tiers` defaults to {'HIGH'}.
+    Run remediation against either a Dockerfile or a compose YAML.
+    Returns {changed, applied, suggested, patched}.
     """
     if apply_tiers is None:
         apply_tiers = {"HIGH"}
 
-    original = dockerfile.read_text()
-    proposals = preview_fixes(original, filename=dockerfile.name)
+    preview_fixes, apply_fixes = _engine(file)
+
+    original = file.read_text()
+    proposals = preview_fixes(original, filename=file.name)
 
     applied_ids = [
         p["fix_id"] for p in proposals
         if p.get("confidence", "LOW").upper() in apply_tiers
     ]
-    patched, applied_messages = apply_fixes(original, applied_ids)
+    patched, _applied_messages = apply_fixes(original, applied_ids)
 
     # Re-preview against the patched file so the "suggested but not
     # applied" set reflects what remains after the high-tier pass.
-    remaining = preview_fixes(patched, filename=dockerfile.name)
+    remaining = preview_fixes(patched, filename=file.name)
 
     applied_set = set(applied_ids)
     applied = [p for p in proposals if p["fix_id"] in applied_set]
@@ -74,13 +96,15 @@ def remediate(
         "applied":   applied,
         "suggested": suggested,
         "patched":   patched,
+        "kind":      "compose" if _is_compose(file) else "dockerfile",
     }
 
 
 def render_summary_section(result: dict) -> str:
     """Markdown section describing what was applied + what was suggested."""
+    kind_label = "compose" if result.get("kind") == "compose" else "Dockerfile"
     lines = []
-    lines.append("## 🔧 Remediation")
+    lines.append(f"## 🔧 Remediation ({kind_label})")
     lines.append("")
 
     if not result["applied"] and not result["suggested"]:
@@ -95,7 +119,6 @@ def render_summary_section(result: dict) -> str:
         for p in result["applied"]:
             lines.append(f"- **[{p['confidence']}]** `{p['rule']}` — {p['description']}")
         lines.append("")
-        # Diffs collapsed by default so the summary stays readable
         for p in result["applied"]:
             lines.append(f"<details><summary>diff: <code>{p['fix_id']}</code></summary>")
             lines.append("")

@@ -51,6 +51,12 @@ def _categorize(f: Finding) -> str | None:
         # Build failure is critical infrastructure — treat it the same
         # way as an escape-vector misconfig: gating, can't ship.
         return "critical_misconfig"
+    if tool == "compose":
+        # Compose findings are CIS Chapter 5 — all critical-misconfig
+        # category. Severity (critical/high/medium/low) is preserved
+        # from the advisor; gating happens via the severity, not the
+        # category itself.
+        return "critical_misconfig"
     if tool == "trivy" and rule.startswith("CVE-"):
         return "cve_base_image"
     if tool == "trivy" and rule.startswith("trivy-secret"):

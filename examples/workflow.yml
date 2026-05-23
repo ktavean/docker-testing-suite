@@ -1,23 +1,11 @@
 # licenta-cicd — container hardening workflow
 #
-# Drop this file at .github/workflows/dhh-scan.yml in your repo. Pin
-# licenta-cicd to a specific version (recommended) by changing the
-# `pip install` line to e.g. `licenta-cicd==0.1.0` once it's on PyPI,
-# or pin the git ref while it's still source-only.
+# Detects which Dockerfile(s) and which docker-compose YAML(s) changed
+# in the commit. Fans out parallel jobs via matrix — one per file. Each
+# Dockerfile flow is independent of each compose flow.
 #
-# Flow:
-#   1. install tools (licenta-cicd, hadolint, trivy, dive)
-#   2. pre-build scanners (hadolint, entropy, cis) — run on source
-#   3. build the image, capturing the log so a failure can be reported
-#   4. record-build → emits BUILD-FAILED finding on exit != 0
-#   5. post-build scanners (trivy, dive) — skipped on build failure
-#   6. aggregate report → summary + annotations + PR comments
-#   7. always: remediate → patches a copy of the Dockerfile
-#   8. always: peter-evans/create-pull-request → opens a PR if patched
-#   9. policy gate → fails the workflow on POLICY_REJECTED (last step)
-#
-# Steps 7–8 use `if: always()` so the developer gets a remediation PR
-# even when the scan rejects the build.
+# Push N Dockerfiles + M compose files in one commit → N+M parallel
+# scan jobs → N+M reports → up to N+M bot PRs.
 
 name: Container Hardening Scan
 
@@ -27,19 +15,85 @@ on:
       - 'Dockerfile'
       - 'Dockerfile.*'
       - 'docker-compose*.yml'
-      - '.github/workflows/dhh-scan.yml'
+      - 'docker-compose*.yaml'
+      - 'compose*.yml'
+      - 'compose*.yaml'
+      - '.github/workflows/scan.yml'
   pull_request:
     paths:
       - 'Dockerfile'
       - 'Dockerfile.*'
       - 'docker-compose*.yml'
+      - 'docker-compose*.yaml'
+      - 'compose*.yml'
+      - 'compose*.yaml'
 
 jobs:
-  scan:
+  # ── Job 1: detect which files changed ─────────────────────────────
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      dockerfiles:  ${{ steps.list.outputs.dockerfiles }}
+      compose:      ${{ steps.list.outputs.compose }}
+      df_count:     ${{ steps.list.outputs.df_count }}
+      cf_count:     ${{ steps.list.outputs.cf_count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: List files to scan
+        id: list
+        run: |
+          set -e
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+            CHANGED=$(git diff --name-only "$BASE" "$HEAD" || true)
+          else
+            if git rev-parse HEAD^ >/dev/null 2>&1; then
+              CHANGED=$(git diff --name-only HEAD^ HEAD || true)
+            else
+              CHANGED=$(git ls-files || true)
+            fi
+          fi
+
+          DOCKERFILES=$(echo "$CHANGED" | grep -E '^Dockerfile(\.|$)' || true)
+          COMPOSE=$(echo "$CHANGED" | grep -E '^((docker-)?compose).*\.ya?ml$' || true)
+
+          # Fallback: workflow-only change with no Dockerfile/compose diff —
+          # scan whatever canonical files exist in the repo.
+          if [ -z "$DOCKERFILES" ] && [ -z "$COMPOSE" ]; then
+            [ -f Dockerfile ] && DOCKERFILES=Dockerfile
+            [ -f docker-compose.yml ] && COMPOSE=docker-compose.yml
+            [ -f compose.yml ] && COMPOSE=compose.yml
+          fi
+
+          DF_JSON=$(echo "$DOCKERFILES" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          CF_JSON=$(echo "$COMPOSE" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          DF_COUNT=$(echo "$DOCKERFILES" | sed '/^$/d' | wc -l)
+          CF_COUNT=$(echo "$COMPOSE" | sed '/^$/d' | wc -l)
+
+          echo "dockerfiles=$DF_JSON" >> "$GITHUB_OUTPUT"
+          echo "compose=$CF_JSON" >> "$GITHUB_OUTPUT"
+          echo "df_count=$DF_COUNT" >> "$GITHUB_OUTPUT"
+          echo "cf_count=$CF_COUNT" >> "$GITHUB_OUTPUT"
+
+          echo "Dockerfiles ($DF_COUNT):";  echo "$DOCKERFILES" | sed 's/^/  - /'
+          echo "Compose ($CF_COUNT):";       echo "$COMPOSE"     | sed 's/^/  - /'
+
+  # ── Job 2: scan each Dockerfile in parallel ──────────────────────
+  scan-dockerfile:
+    needs: detect
+    if: needs.detect.outputs.df_count != '0'
     runs-on: ubuntu-latest
     permissions:
-      contents: write           # bot PR creation needs write
-      pull-requests: write      # PR review comments + opening remediation PR
+      contents: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        dockerfile: ${{ fromJSON(needs.detect.outputs.dockerfiles) }}
 
     steps:
       - uses: actions/checkout@v4
@@ -47,10 +101,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: pip
 
       - name: Install licenta-cicd
-        run: pip install git+https://github.com/YOUR-USER/licenta-cicd.git
+        run: pip install git+https://github.com/ktavean/docker-testing-suite.git
 
       - name: Install hadolint
         run: |
@@ -58,10 +111,10 @@ jobs:
             https://github.com/hadolint/hadolint/releases/latest/download/hadolint-Linux-x86_64
           sudo chmod +x /usr/local/bin/hadolint
 
-      - name: Install Trivy (latest)
-        uses: aquasecurity/setup-trivy@v0.2.0
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.2.6
 
-      - name: Cache Trivy DB (refreshes every 6h on its own)
+      - name: Cache Trivy DB
         uses: actions/cache@v4
         with:
           path: ~/.cache/trivy
@@ -74,24 +127,27 @@ jobs:
             "https://github.com/wagoodman/dive/releases/download/v${DIVE_VERSION}/dive_${DIVE_VERSION}_linux_amd64.deb"
           sudo dpkg -i /tmp/dive.deb
 
+      - name: Compute identifiers
+        id: ids
+        run: |
+          SAFE=$(echo "${{ matrix.dockerfile }}" | tr './' '--')
+          echo "safe=$SAFE" >> "$GITHUB_OUTPUT"
+          echo "tag=scan-${SAFE,,}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
       - name: Prepare findings dir
         run: mkdir -p findings
 
-      # ── Pre-build scanners (source only) ─────────────────────────────
-
       - name: Hadolint scan
-        run: licenta-cicd scan hadolint Dockerfile --out findings/hadolint.json
+        run: licenta-cicd scan hadolint "${{ matrix.dockerfile }}" --out findings/hadolint.json
         continue-on-error: true
 
       - name: Entropy scan
-        run: licenta-cicd scan entropy Dockerfile --out findings/entropy.json
+        run: licenta-cicd scan entropy "${{ matrix.dockerfile }}" --out findings/entropy.json
         continue-on-error: true
 
       - name: CIS scan
-        run: licenta-cicd scan cis Dockerfile --out findings/cis.json
+        run: licenta-cicd scan cis "${{ matrix.dockerfile }}" --out findings/cis.json
         continue-on-error: true
-
-      # ── Build (captured separately so build failure becomes a finding) ─
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -103,14 +159,12 @@ jobs:
           set +e
           docker buildx build \
             --load \
-            --cache-from type=gha \
-            --cache-to type=gha,mode=max \
-            -t dhh-scan:${{ github.sha }} \
-            -f Dockerfile . 2>&1 | tee /tmp/build.log
+            --cache-from type=gha,scope=${{ steps.ids.outputs.safe }} \
+            --cache-to type=gha,mode=max,scope=${{ steps.ids.outputs.safe }} \
+            -t ${{ steps.ids.outputs.tag }} \
+            -f "${{ matrix.dockerfile }}" . 2>&1 | tee /tmp/build.log
           EXIT=${PIPESTATUS[0]}
           echo "exit-code=$EXIT" >> "$GITHUB_OUTPUT"
-          # Don't fail this step — record-build will emit the finding,
-          # and the policy gate at the end will reject if needed.
           exit 0
 
       - name: Record build status
@@ -118,16 +172,15 @@ jobs:
           licenta-cicd record-build \
             --exit-code ${{ steps.build.outputs.exit-code }} \
             --log /tmp/build.log \
+            --dockerfile "${{ matrix.dockerfile }}" \
             --out findings/build.json
-
-      # ── Post-build scanners (need the built image) ───────────────────
 
       - name: Trivy scan
         if: steps.build.outputs.exit-code == '0'
         run: |
           licenta-cicd scan trivy \
-            --image dhh-scan:${{ github.sha }} \
-            --dockerfile Dockerfile \
+            --image ${{ steps.ids.outputs.tag }} \
+            --dockerfile "${{ matrix.dockerfile }}" \
             --out findings/trivy.json
         continue-on-error: true
 
@@ -135,11 +188,9 @@ jobs:
         if: steps.build.outputs.exit-code == '0'
         run: |
           licenta-cicd scan dive \
-            --image dhh-scan:${{ github.sha }} \
+            --image ${{ steps.ids.outputs.tag }} \
             --out findings/dive.json
         continue-on-error: true
-
-      # ── Aggregate report ────────────────────────────────────────────
 
       - name: Aggregate report
         if: always()
@@ -152,45 +203,40 @@ jobs:
             --summary "$GITHUB_STEP_SUMMARY" \
             --annotations \
             --pr-comments \
-            --dockerfile Dockerfile \
-            --image "dhh-scan:${{ github.sha }}"
+            --dockerfile "${{ matrix.dockerfile }}" \
+            --image "${{ steps.ids.outputs.tag }}"
 
       - name: Upload findings artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dhh-findings
+          name: dhh-findings-${{ steps.ids.outputs.safe }}
           path: findings/
           retention-days: 90
-
-      # ── Remediation → bot PR ────────────────────────────────────────
-      # Runs even on REJECTED scans so the developer always gets a
-      # proposed fix alongside the failure.
 
       - name: Generate remediation
         if: always()
         run: |
-          cp Dockerfile /tmp/Dockerfile.original
-          licenta-cicd remediate /tmp/Dockerfile.original \
-            --out Dockerfile \
+          cp "${{ matrix.dockerfile }}" /tmp/original
+          licenta-cicd remediate /tmp/original \
+            --out "${{ matrix.dockerfile }}" \
             --apply-tiers HIGH \
             --summary "$GITHUB_STEP_SUMMARY"
 
-      - name: Open remediation PR (HIGH-confidence fixes only)
+      - name: Open remediation PR
         if: always()
         uses: peter-evans/create-pull-request@v6
         with:
-          branch: licenta-cicd/auto-remediation
+          branch: licenta-cicd/auto-remediation-${{ steps.ids.outputs.safe }}
           base: ${{ github.head_ref || github.ref_name }}
-          title: '[licenta-cicd] Proposed Dockerfile hardening'
-          commit-message: 'chore: apply licenta-cicd HIGH-confidence remediations'
+          title: '[licenta-cicd] Hardening for `${{ matrix.dockerfile }}`'
+          commit-message: 'chore: licenta-cicd HIGH remediation for ${{ matrix.dockerfile }}'
           delete-branch: true
-          add-paths: Dockerfile
+          add-paths: ${{ matrix.dockerfile }}
           body: |
-            This PR was auto-generated by **licenta-cicd**.
+            Auto-generated by **licenta-cicd** for `${{ matrix.dockerfile }}`.
 
-            It contains only **HIGH-confidence** remediations from the
-            most recent scan. Review carefully before merging — even
+            HIGH-confidence remediations only. Review carefully — even
             HIGH-confidence fixes can be wrong for your specific case.
 
             **To suppress a finding instead of applying its fix**, add
@@ -201,10 +247,177 @@ jobs:
             (Applies to CIS and ENTROPY findings only; other tools have
             their own ignore mechanisms.)
 
-            See the workflow run for the full report, including
-            MEDIUM/LOW-confidence suggestions that were *not* applied.
+      - name: Policy gate
+        if: always()
+        run: licenta-cicd policy --in findings/ --fail-on POLICY_REJECTED
 
-      # ── Policy gate (LAST — can fail the workflow) ──────────────────
+  # ── Job 3: scan each docker-compose file in parallel ─────────────
+  scan-compose:
+    needs: detect
+    if: needs.detect.outputs.cf_count != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        compose_file: ${{ fromJSON(needs.detect.outputs.compose) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install licenta-cicd
+        run: pip install git+https://github.com/ktavean/docker-testing-suite.git
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.2.6
+
+      - name: Cache Trivy DB
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ runner.os }}
+
+      - name: Compute identifiers
+        id: ids
+        run: |
+          SAFE=$(echo "${{ matrix.compose_file }}" | tr './' '--')
+          echo "safe=$SAFE" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare findings dir
+        run: mkdir -p findings
+
+      # ── Compose static analysis (CIS Chapter 5) ─────────────────
+      - name: Compose scan
+        run: |
+          licenta-cicd scan compose "${{ matrix.compose_file }}" \
+            --out findings/compose.json
+        continue-on-error: true
+
+      # ── Resolve compose images (build any with `build:`, pull rest) ──
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve compose images
+        id: build
+        continue-on-error: true
+        run: |
+          set +e
+          COMPOSE_FILE="${{ matrix.compose_file }}"
+          : > /tmp/build.log
+
+          # 1. Build any services with `build:` directives.
+          docker compose -f "$COMPOSE_FILE" build 2>&1 | tee -a /tmp/build.log
+          BUILD_RC=${PIPESTATUS[0]}
+
+          # 2. Enumerate all images referenced (both built and `image:`-only).
+          docker compose -f "$COMPOSE_FILE" config --images > /tmp/images.txt 2>>/tmp/build.log || true
+          echo "--- Images referenced by $COMPOSE_FILE ---" | tee -a /tmp/build.log
+          cat /tmp/images.txt | tee -a /tmp/build.log
+
+          # 3. Pull each image that isn't already present locally.
+          MISSING=0
+          while IFS= read -r IMG; do
+            [ -z "$IMG" ] && continue
+            if ! docker image inspect "$IMG" >/dev/null 2>&1; then
+              echo "Pulling $IMG..." | tee -a /tmp/build.log
+              if ! docker pull "$IMG" 2>&1 | tee -a /tmp/build.log; then
+                MISSING=$((MISSING + 1))
+              fi
+            fi
+          done < /tmp/images.txt
+
+          # 4. Decide overall build exit code: any missing image = failure.
+          if [ "$BUILD_RC" -ne 0 ] || [ "$MISSING" -gt 0 ]; then
+            echo "exit-code=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "exit-code=0" >> "$GITHUB_OUTPUT"
+          fi
+          exit 0
+
+      - name: Record build status
+        run: |
+          licenta-cicd record-build \
+            --exit-code ${{ steps.build.outputs.exit-code }} \
+            --log /tmp/build.log \
+            --dockerfile "${{ matrix.compose_file }}" \
+            --out findings/build.json
+
+      # ── Trivy on each compose image (parallel scan via loop) ─────
+      - name: Trivy scan each compose image
+        if: steps.build.outputs.exit-code == '0'
+        continue-on-error: true
+        run: |
+          IDX=0
+          while IFS= read -r IMG; do
+            [ -z "$IMG" ] && continue
+            IDX=$((IDX + 1))
+            SAFE_IMG=$(echo "$IMG" | tr ':/' '--' | tr -d '@')
+            echo "Trivy on $IMG → findings/trivy-${IDX}-${SAFE_IMG}.json"
+            licenta-cicd scan trivy \
+              --image "$IMG" \
+              --out "findings/trivy-${IDX}-${SAFE_IMG}.json" || true
+          done < /tmp/images.txt
+
+      # ── Aggregate report ────────────────────────────────────────
+      - name: Aggregate report
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER:    ${{ github.event.pull_request.number }}
+        run: |
+          licenta-cicd report \
+            --in findings/ \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --annotations \
+            --pr-comments \
+            --dockerfile "${{ matrix.compose_file }}"
+
+      - name: Upload findings artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dhh-findings-${{ steps.ids.outputs.safe }}
+          path: findings/
+          retention-days: 90
+
+      # ── Remediation → bot PR (same flow as Dockerfile) ──────────
+      - name: Generate remediation
+        if: always()
+        run: |
+          cp "${{ matrix.compose_file }}" /tmp/original.yml
+          licenta-cicd remediate /tmp/original.yml \
+            --out "${{ matrix.compose_file }}" \
+            --apply-tiers HIGH \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Open remediation PR
+        if: always()
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: licenta-cicd/auto-remediation-${{ steps.ids.outputs.safe }}
+          base: ${{ github.head_ref || github.ref_name }}
+          title: '[licenta-cicd] Hardening for `${{ matrix.compose_file }}`'
+          commit-message: 'chore: licenta-cicd HIGH remediation for ${{ matrix.compose_file }}'
+          delete-branch: true
+          add-paths: ${{ matrix.compose_file }}
+          body: |
+            Auto-generated by **licenta-cicd** for `${{ matrix.compose_file }}`.
+
+            HIGH-confidence compose hardening only — `privileged: true`
+            removal, host-namespace removal, `cap_add: ALL` → `cap_drop: ALL`,
+            and `security_opt: no-new-privileges:true` added.
+
+            Review carefully before merging. Some changes may break
+            services that legitimately require elevated privileges
+            (use cases where you genuinely need `privileged: true`,
+            host networking, etc. — those services should be excluded
+            from auto-remediation).
 
       - name: Policy gate
         if: always()

@@ -13,6 +13,8 @@ authors = [{name = "DHH"}]
 dependencies = [
     "bashlex>=0.18",
     "dockerfile-parse>=2.0",
+    "pyyaml>=6.0",
+    "ruamel.yaml>=0.18",
 ]
 
 [project.scripts]

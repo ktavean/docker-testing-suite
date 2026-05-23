@@ -28,27 +28,25 @@ External tools the workflow needs on PATH: `hadolint`, `trivy`, `dive`,
 ## CLI surface
 
 ```
-licenta-cicd scan hadolint <dockerfile> --out FILE
-licenta-cicd scan entropy  <dockerfile> --out FILE
-licenta-cicd scan cis      <dockerfile> --out FILE
-licenta-cicd scan trivy    --image IMG  [--dockerfile FILE] --out FILE
-licenta-cicd scan dive     --image IMG  --out FILE
+licenta-cicd scan hadolint <dockerfile>   --out FILE
+licenta-cicd scan entropy  <dockerfile>   --out FILE
+licenta-cicd scan cis      <dockerfile>   --out FILE
+licenta-cicd scan compose  <compose-yml>  --out FILE
+licenta-cicd scan trivy    --image IMG    [--dockerfile FILE] --out FILE
+licenta-cicd scan dive     --image IMG    --out FILE
 licenta-cicd record-build  --exit-code N --log FILE --out FILE
 licenta-cicd report        --in DIR --summary FILE [--annotations] [--pr-comments]
-licenta-cicd remediate     <dockerfile> --out FILE [--apply-tiers HIGH,MEDIUM,LOW] [--summary FILE]
-licenta-cicd policy        --in DIR [--fail-on {WARNING,POLICY_REJECTED}]
+licenta-cicd remediate     <file>         --out FILE [--apply-tiers HIGH,MEDIUM,LOW] [--summary FILE]
+licenta-cicd policy        --in DIR       [--fail-on {WARNING,POLICY_REJECTED}]
 ```
 
-Each `scan` writes JSON findings to `--out`. `record-build` writes a
-synthetic finding when `docker build` exits non-zero (the workflow's
-build step captures stdout/stderr so the actual error reason is
-embedded in the report). `report` reads every `*.json` in `--in` and
-produces the markdown summary + (optionally) GitHub annotations and
-inline PR review comments. `remediate` applies confidence-tiered fixes
-(HIGH by default) to a copy of the Dockerfile; the workflow then opens
-a PR with the diff via `peter-evans/create-pull-request`. `policy`
-reads the findings dir and exits non-zero when the verdict trips the
-threshold.
+`scan compose` runs CIS Chapter 5 checks against a docker-compose YAML
+(privileged services, host namespace sharing, capabilities, resource
+limits, read-only rootfs, no-new-privileges, etc.). `remediate`
+auto-detects whether the input is a Dockerfile or a compose YAML and
+dispatches to the right fixer set — both share the same HIGH/MEDIUM/LOW
+confidence model and the workflow opens a bot PR for either kind when
+HIGH-confidence fixes apply.
 
 ## Workflow
 

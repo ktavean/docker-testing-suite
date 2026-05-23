@@ -48,6 +48,7 @@ def _read_findings(in_dir: Path) -> list[Finding]:
 def _hadolint(): from .scanners import hadolint; return hadolint
 def _entropy():  from .scanners import entropy;  return entropy
 def _cis():      from .scanners import cis;      return cis
+def _compose():  from .scanners import compose;  return compose
 def _trivy():    from .scanners import trivy;    return trivy
 def _dive():     from .scanners import dive;     return dive
 
@@ -78,6 +79,14 @@ def cmd_scan_cis(args) -> int:
     findings = filter_ignored(findings, df)
     _write_findings(Path(args.out), findings)
     print(f"cis: {len(findings)} finding(s) → {args.out}")
+    return 0
+
+
+def cmd_scan_compose(args) -> int:
+    cf = Path(args.compose)
+    findings = _compose().scan(cf)
+    _write_findings(Path(args.out), findings)
+    print(f"compose: {len(findings)} finding(s) → {args.out}")
     return 0
 
 
@@ -167,11 +176,11 @@ def cmd_record_build(args) -> int:
 
 def cmd_remediate(args) -> int:
     from .remediate import remediate, render_summary_section, _parse_tiers
-    df = Path(args.dockerfile)
+    f = Path(args.file)
     out = Path(args.out)
     apply_tiers = _parse_tiers(args.apply_tiers) if args.apply_tiers else {"HIGH"}
-    result = remediate(df, out, apply_tiers=apply_tiers)
-    print(f"remediate: applied {len(result['applied'])} fix(es), "
+    result = remediate(f, out, apply_tiers=apply_tiers)
+    print(f"remediate ({result['kind']}): applied {len(result['applied'])} fix(es), "
           f"suggested {len(result['suggested'])} more  ·  changed={result['changed']}")
     if args.summary:
         with open(args.summary, "a") as fh:
@@ -205,6 +214,11 @@ def _build_parser() -> argparse.ArgumentParser:
     sp = sc_sub.add_parser("cis", help="CIS Docker Benchmark Chapter 4 checks")
     sp.add_argument("dockerfile"); sp.add_argument("--out", required=True)
     sp.set_defaults(func=cmd_scan_cis)
+
+    sp = sc_sub.add_parser("compose", help="docker-compose security checks (CIS Chapter 5)")
+    sp.add_argument("compose", help="path to docker-compose YAML file")
+    sp.add_argument("--out", required=True)
+    sp.set_defaults(func=cmd_scan_compose)
 
     sp = sc_sub.add_parser("trivy", help="Trivy image (vuln+secret) + config")
     sp.add_argument("--image", required=True)
@@ -251,10 +265,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # remediate
     rm = sub.add_parser("remediate",
-                        help="Apply confidence-tiered fixes to a Dockerfile")
-    rm.add_argument("dockerfile", help="input Dockerfile")
+                        help="Apply confidence-tiered fixes to a Dockerfile or compose YAML")
+    rm.add_argument("file", help="input Dockerfile or docker-compose YAML")
     rm.add_argument("--out", required=True,
-                    help="output path for the patched Dockerfile (may equal input to modify in place)")
+                    help="output path for the patched file (may equal input to modify in place)")
     rm.add_argument("--apply-tiers", default="HIGH",
                     help="comma-separated tiers to auto-apply (default: HIGH; "
                          "e.g. HIGH,MEDIUM to also apply MEDIUM)")
